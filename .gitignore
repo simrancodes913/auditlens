@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.pyc
+*.db
+.env
+data/test_pack/*
+!data/test_pack/.gitkeep
+
+# Local environment & generated test files
+.venv/
+__pycache__/
+*.pyc
+*.db
+.env
+data/test_pack/*
+!data/test_pack/.gitkeep
