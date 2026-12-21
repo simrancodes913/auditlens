@@ -1,0 +1,7 @@
+pymupdf
+pillow
+reportlab
+opencv-python-headless
+numpy
+pydantic
+rapidocr-onnxruntime
