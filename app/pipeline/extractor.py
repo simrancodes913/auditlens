@@ -1,4 +1,5 @@
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -117,7 +118,10 @@ def _extract_ocr_tokens(file_path: Path, dpi: int = 200) -> tuple[list[TextToken
     angle = estimate_skew_angle(gray)
     if abs(angle) >= 0.5:
         img = deskew_image(img, angle)
-
+    h, w = img.shape[:2]
+    if w < 1800:
+        scale = 1800.0 / float(w)
+        img = cv2.resize(img, (1800, int(round(h * scale))), interpolation=cv2.INTER_CUBIC)
     page_width = float(img.shape[1])
     engine = _get_ocr_engine()
     result, _ = engine(img)
@@ -140,7 +144,7 @@ def _extract_ocr_tokens(file_path: Path, dpi: int = 200) -> tuple[list[TextToken
                     confidence=float(score),
                 )
             )
-    return tokens, page_width
+    return tokens, page_width, img
 
 
 def _group_into_rows(tokens: list[TextToken]) -> list[list[TextToken]]:
@@ -179,17 +183,79 @@ def _search(pattern: str, text: str) -> Optional[str]:
     m = re.search(pattern, text, flags=re.IGNORECASE | re.MULTILINE)
     return m.group(1).strip() if m else None
 
+def _rescue_missing_qty(
+    ocr_image: np.ndarray, row: list[TextToken]
+) -> Optional[float]:
+    """Crops the gap between Description and Rate and runs OCR recognition without DBNet."""
+    rate_idx = next(
+        (i for i, t in enumerate(row) if re.search(r"[\d,]+\.\d{2}", t.text)),
+        None,
+    )
+    if rate_idx is None or rate_idx == 0:
+        return None
 
+    h_img, w_img = ocr_image.shape[:2]
+    x_min = max(0, int(max(t.x1 for t in row[:rate_idx])) + 2)
+    x_max = min(w_img, int(row[rate_idx].x0) - 2)
+    if x_max - x_min < 12:
+        return None
+
+    y_top = min(t.y0 for t in row)
+    y_bot = max(t.y1 for t in row)
+    pad_y = max(3, int((y_bot - y_top) * 0.2))
+    y_min = max(0, int(y_top) - pad_y)
+    y_max = min(h_img, int(y_bot) + pad_y)
+
+    cell = ocr_image[y_min:y_max, x_min:x_max]
+    if cell.size == 0:
+        return None
+
+    # Check with OpenCV whether ink actually exists in the Qty cell
+    gray = cv2.cvtColor(cell, cv2.COLOR_BGR2GRAY)
+    bg_level = float(np.percentile(gray, 90))
+    ink_thresh = min(200, max(40, int(bg_level - 35)))
+    mask = (gray < ink_thresh).astype(np.uint8) * 255
+    if mask.shape[1] > 40:
+        mask[(mask > 0).mean(axis=1) > 0.7] = 0  # strip horizontal table divider lines
+
+    pts = cv2.findNonZero(mask)
+    if pts is None or len(pts) < 8:
+        return None
+
+    bx, by, bw, bh = cv2.boundingRect(pts)
+    ch, cw = cell.shape[:2]
+    m = 4
+    tight = cell[
+        max(0, by - m) : min(ch, by + bh + m),
+        max(0, bx - m) : min(cw, bx + bw + m),
+    ]
+    padded = cv2.copyMakeBorder(
+        tight, 8, 8, 12, 12, cv2.BORDER_CONSTANT, value=(255, 255, 255)
+    )
+
+# Call text_recognizer directly so a 0.499 score isn't dropped by RapidOCR's 0.50 cutoff
+    engine = _get_ocr_engine()
+    rec_res, _ = engine.text_recognizer([padded])
+    if not rec_res:
+        return None
+
+    raw_txt, score = rec_res[0]
+    if float(score) < 0.35:
+        return None
+
+    txt = unicodedata.normalize("NFKC", str(raw_txt)).strip()
+    return float(txt) if re.fullmatch(r"\d+(?:\.\d+)?", txt) else None
 def _parse_tokens_to_invoice(
     file_name: str,
     method: str,
     tokens: list[TextToken],
     page_width: float,
     occluded_count: int,
+    ocr_image: Optional[np.ndarray] = None,
 ) -> InvoiceData:
     rows = _group_into_rows(tokens)
     row_lines = [" ".join(t.text for t in row) for row in rows]
-    # Normalize accidental OCR spaces after commas in numbers (e.g. "5, 000.00")
+    # Normalize accidental OCR spaces after commas in numbers (e.g."5,000.00")
     row_lines = [re.sub(r"(\d),\s+(\d)", r"\1,\2", ln) for ln in row_lines]
     raw_text = "\n".join(row_lines)
 
@@ -253,14 +319,18 @@ def _parse_tokens_to_invoice(
     vendor_bank = _search(r"Bank\s*A/?C\s*[:\-]?\s*(\d{6,20})", seller_text)
     vendor_ifsc = _search(r"IFSC\s*[:\-]?\s*([A-Z0-9]{11})", seller_text)
 
-    # 3. Line items between table header and totals block
+# 3. Line items between table header and totals block
     line_items: list[LineItem] = []
     if table_start is not None:
         item_pattern = re.compile(
             r"^(.+?)\s+(\d+(?:\.\d+)?)\s+(?:Rs[\.,:]?\s*)?([\d,]+\.\d{2})\s+(?:Rs[\.,:]?\s*)?([\d,]+\.\d{2})$",
             re.IGNORECASE,
         )
-        for ln in row_lines[table_start + 1 :]:
+        two_num_pattern = re.compile(
+            r"^(.+?)\s+(?:Rs[\.,:]?\s*)?([\d,]+\.\d{2})\s+(?:Rs[\.,:]?\s*)?([\d,]+\.\d{2})$",
+            re.IGNORECASE,
+        )
+        for row, ln in zip(rows[table_start + 1 :], row_lines[table_start + 1 :]):
             low = ln.lower()
             if any(k in low for k in ("subtotal", "cgst", "sgst", "igst", "grand total")):
                 break
@@ -274,6 +344,19 @@ def _parse_tokens_to_invoice(
                         amount=_to_float(m.group(4)) or 0.0,
                     )
                 )
+            elif ocr_image is not None:
+                m2 = two_num_pattern.match(ln.strip())
+                if m2:
+                    qty = _rescue_missing_qty(ocr_image, row)
+                    if qty is not None:
+                        line_items.append(
+                            LineItem(
+                                description=m2.group(1).strip(),
+                                quantity=qty,
+                                rate=_to_float(m2.group(2)) or 0.0,
+                                amount=_to_float(m2.group(3)) or 0.0,
+                            )
+                        )
 
     # 4. Totals & taxes
     subtotal = _to_float(
@@ -357,12 +440,12 @@ def extract_invoice(file_path: Path) -> InvoiceData:
                 path.name, "native_pdf", tokens, page_width, occluded
             )
         # Image-only PDF fallback (e.g., scanned PDF or Pillow-saved PDF)
-        tokens, page_width = _extract_ocr_tokens(path)
-        return _parse_tokens_to_invoice(path.name, "ocr", tokens, page_width, 0)
+        tokens, page_width, ocr_image = _extract_ocr_tokens(path)
+        return _parse_tokens_to_invoice(path.name, "ocr", tokens, page_width, 0, ocr_image)
 
     if suffix in SUPPORTED_IMAGES:
-        tokens, page_width = _extract_ocr_tokens(path)
-        return _parse_tokens_to_invoice(path.name, "ocr", tokens, page_width, 0)
+        tokens, page_width, ocr_image = _extract_ocr_tokens(path)
+        return _parse_tokens_to_invoice(path.name, "ocr", tokens, page_width, 0, ocr_image)
 
     raise ValueError(f"Unsupported file format: {suffix}")
 
