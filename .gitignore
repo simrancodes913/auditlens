@@ -14,3 +14,11 @@ __pycache__/
 .env
 data/test_pack/*
 !data/test_pack/.gitkeep
+
+*.db
+*.db-wal
+*.db-shm
+
+*.db
+*.db-wal
+*.db-shm
