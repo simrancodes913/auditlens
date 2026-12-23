@@ -42,3 +42,16 @@ class InvoiceData(BaseModel):
     occluded_spans_detected: int = 0
     missing_fields: list[str] = Field(default_factory=list)
     raw_text: str = ""
+
+class AuditFlag(BaseModel):
+    code: str
+    severity: Literal["INFO", "WARNING", "CRITICAL"]
+    stage: Literal["prescan", "rules", "matcher", "forensics", "duplicates"]
+    message: str
+    expected: Optional[str] = None
+    actual: Optional[str] = None
+
+class StageResult(BaseModel):
+    stage: Literal["rules", "matcher", "forensics", "duplicates"]
+    passed: bool
+    flags: list[AuditFlag] = []
